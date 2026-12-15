@@ -1,0 +1,107 @@
+# ---------------------------------------------------------------
+# Operating system
+# ---------------------------------------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+Desktop.ini
+ehthumbs.db
+
+# ---------------------------------------------------------------
+# Editors and IDEs
+# ---------------------------------------------------------------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.code-workspace
+
+# ---------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.envdir/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---------------------------------------------------------------
+# Local configuration and credentials
+# ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.local
+*.local.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# ---------------------------------------------------------------
+# JavaScript tooling (optional; no runtime npm requirement)
+# ---------------------------------------------------------------
+node_modules/
+.npm/
+.pnpm-store/
+
+# ---------------------------------------------------------------
+# Browser automation and test output
+# ---------------------------------------------------------------
+.playwright/
+.browser-profile/
+.chrome-profile/
+.chromium-profile/
+test-results/
+playwright-report/
+browser-results/
+screenshots/
+traces/
+
+# ---------------------------------------------------------------
+# Generated output and temporary files
+# ---------------------------------------------------------------
+.cache/
+.tmp/
+tmp/
+temp/
+scratch/
+artifacts/
+.staging/
+build/
+dist/
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# ---------------------------------------------------------------
+# Blender temporary files
+# ---------------------------------------------------------------
+*.blend[0-9]*
+*.blend@
+*.blend~
+*.autosave
+
+# ---------------------------------------------------------------
+# Agent wrappers and machine-local state (never publish)
+# ---------------------------------------------------------------
+/SKILL.md
+/.agents/
+/.claude/
+/.codex/
+/.cursor/
+/.agent/
+/.skill/
+/skills/
+AGENTS.local.md
+CLAUDE.local.md

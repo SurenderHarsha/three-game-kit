@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<!-- ============================================================
+  THREE GAME KIT — game-boilerplate.html (r187, WebGL-first)
+  Copy this file per game. Patterns (hardened):
+  - import map pinned to three@0.187.0. three.js EXAMPLE models and
+    textures come from the gh-mirror (npm strips them):
+    https://cdn.jsdelivr.net/gh/mrdoob/three.js@r187/examples/...
+  - WebGL is the shipped default. A WebGPU variant is per-game:
+    import "three/webgpu" + "three/tsl" (map exposes them) and swap
+    the renderer. This file is NOT dual-renderer; do not claim it is.
+    (Crystal Passage is RETIRED — never cite it as a reference.)
+  - Real GLB runtime: GLTFLoader + MeshoptDecoder + KTX2Loader are
+    wired; load assets through window.__loadGLB(url, opts).
+  - low-end: explicit ?fast = reduced context (no AA, pixelRatio 1,
+    shadows off). Software-renderer STRING detection applies the same
+    degradations post-creation (it cannot change antialiasing — the
+    context already exists). Documented as a heuristic, not a classifier.
+  - inputs: keyboard and joystick tracked separately, arbitrated at
+    simulation time (joystick wins while active); joystick is ANALOG
+    with a symmetric deadzone; camera orbits on one tracked pointer.
+  - loading: required/optional asset counters + hard fail-safe that
+    NEVER hides a fatal error; window.__ready is the real readiness
+    signal; window.__fatal marks unrecoverable errors.
+  - determinism: __pause, __step(n,dt) (auto-pauses, advances a sim
+    clock), __tick (manual frame), __reset (clears input + state +
+    sim clock), __inspect() (state/draw-call/fps dump).
+  Replace PAWN geometry with the real game object. Add game systems
+  per the docs/ delegation matrix.
+============================================================ -->
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Three Game Kit — New Game</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;font-family:system-ui,sans-serif;touch-action:none;user-select:none;-webkit-user-select:none;}
+  canvas{width:100%;height:100%;display:block;}
+  #load{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#05070d;color:#cfe3ff;z-index:9;transition:opacity .8s;text-align:center;}
+  #load .t{letter-spacing:.35em;font-size:18px;font-weight:700;margin-bottom:14px;}
+  #load .s{font-size:11px;color:#7f94b4;letter-spacing:.2em;}
+  #load.off{opacity:0;pointer-events:none;}
+  #hud{position:fixed;inset:0;pointer-events:none;color:#fff;z-index:5;text-shadow:0 1px 3px rgba(0,0,0,.6);}
+  #hud .top{position:absolute;top:12px;left:16px;right:16px;display:flex;justify-content:space-between;align-items:flex-start;}
+  #hud .title{font-weight:800;letter-spacing:.18em;font-size:14px;}
+  #spd{font-variant-numeric:tabular-nums;font-size:26px;font-weight:800;opacity:.92;}
+  #spd small{font-size:11px;font-weight:500;opacity:.7;}
+  .hint{position:absolute;bottom:14px;left:0;right:0;text-align:center;font-size:12px;opacity:.75;letter-spacing:.05em;}
+  .credit{position:absolute;bottom:2px;right:8px;font-size:9px;opacity:.4;}
+  #joystick{position:fixed;left:26px;bottom:26px;z-index:6;display:none;}
+  body.touch #joystick{display:block;}
+  #joyBase{width:118px;height:118px;border-radius:50%;background:rgba(255,255,255,.12);border:2px solid rgba(255,255,255,.35);position:relative;}
+  #joyKnob{position:absolute;left:50%;top:50%;width:54px;height:54px;margin:-27px;border-radius:50%;background:rgba(255,255,255,.28);border:2px solid rgba(255,255,255,.5);}
+</style></head><body>
+<div id="load"><div class="t">THREE GAME KIT</div><div class="s" id="lds">RAISING THE SCENE…</div></div>
+<div id="hud">
+  <div class="top"><div class="title" id="gtitle">NEW GAME</div><div id="spd">0<small>&nbsp;KM/H</small></div></div>
+  <div class="hint" id="hint"><b>W/S</b> forward / reverse · <b>A/D</b> turn &nbsp;|&nbsp; <b>Drag</b> = orbit cam · <b>Scroll</b> = zoom · <b>R</b> = reset</div>
+  <div class="credit">Three Game Kit — assets: see credits per game</div>
+</div>
+<div id="joystick"><div id="joyBase"><div id="joyKnob"></div></div></div>
+
+<script type="importmap">{"imports":{
+  "three":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+  "three/webgpu":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+  "three/tsl":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+  "three/tsl/display":"https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+  "three/addons/":"https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+  "three-mesh-bvh":"https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.10.1/build/index.module.js"
+}}</script>
+
+<!-- Boot-failure fail-safe: runs even if the module import below fails.
+     __bootOK is set only once the module starts rendering; __fatal marks
+     an unrecoverable error so this does NOT replace the visible error. -->
+<script>
+setTimeout(function(){
+  if(!window.__bootOK && !window.__fatal){
+    var l=document.getElementById('lds');
+    l.textContent='FAILED TO START — check network/CDN and WebGL support (see console)';
+  }
+},15000);
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {MeshoptDecoder} from 'three/addons/libs/meshopt_decoder.module.js';
+import {KTX2Loader} from 'three/addons/loaders/KTX2Loader.js';
+import {RGBELoader} from 'three/addons/loaders/RGBELoader.js';
+// engine helper library (lib/*.js lives next to the game; see references/game-recipes.md)
+import { clamp } from './lib/math.js';
+import { rng } from './lib/random.js';
+import { timeline } from './lib/time.js';
+import { emitter } from './lib/events.js';
+import { frameStats, sessionLog } from './lib/stats.js';
+import { actionMap, firstGamepad } from './lib/input.js';
+import { createHUD } from './lib/hud.js';
+
+const ASSET='https://cdn.jsdelivr.net/gh/mrdoob/three.js@r187/examples/';
+const isTouch=('ontouchstart' in window)||navigator.maxTouchPoints>0;
+if(isTouch)document.body.classList.add('touch');
+document.getElementById('hint').style.display=isTouch?'none':'block';
+// exact &-param match, not substring search
+const FAST=new URLSearchParams(location.search).has('fast');
+
+// --- orbit camera state ---
+const CAM ={yawRel:Math.PI,pitch:0.44,dist:9};   // smoothed actual
+const CAM_T={yawRel:Math.PI,pitch:0.44,dist:9};   // drag/zoom targets
+function resetCam(){CAM_T.yawRel=Math.PI;CAM_T.pitch=0.44;CAM_T.dist=9;}
+const clampPitch=v=>Math.max(-0.04,Math.min(1.42,v));
+window.__CAM=CAM;window.__CAM_T=CAM_T;window.resetCam=resetCam;
+
+const canvas=document.createElement('canvas');
+document.body.appendChild(canvas);
+const loading=document.getElementById('load'),lds=document.getElementById('lds');
+const speedEl=document.getElementById('spd');
+
+// --- loading state machine (hardened): ---------------------------
+// Real readiness: overlay clears ONLY when required pending hits 0, and a
+// required asset started LATE can re-hold it. showError() re-shows the
+// overlay so failures are never hidden. A slow-load WARNING appears at 12s
+// without lying about readiness.
+window.__assetsPending={req:0,opt:0};
+window.__fatal=false;
+window.__ready=false;
+let _ready=false;
+let readyTimer=null;
+function showError(text){
+  if(window.__fatal)return;
+  window.__fatal=true; window.__ready=false; _ready=false;
+  clearTimeout(readyTimer); readyTimer=null;
+  loading.classList.remove('off');
+  lds.textContent=text;
+}
+function forceReady(){
+  readyTimer=null;
+  if(window.__fatal||_ready)return;
+  if(!window.__bootOK)return;
+  if(window.__assetsPending.req!==0)return;
+  _ready=true; window.__ready=true;
+  loading.classList.add('off');
+}
+function maybeReady(){
+  if(_ready||window.__fatal)return;
+  if(!window.__bootOK)return;
+  if(window.__assetsPending.req>0)return;
+  if(readyTimer!==null)return;
+  readyTimer=setTimeout(forceReady,350);
+}
+window.__assetStart=(required=true)=>{
+  const key=required?'req':'opt';
+  window.__assetsPending[key]++;
+  if(required){
+    clearTimeout(readyTimer); readyTimer=null;
+    if(_ready){ _ready=false; window.__ready=false; loading.classList.remove('off'); }
+  }
+};
+window.__assetDone=(required=true)=>{
+  const key=required?'req':'opt';
+  window.__assetsPending[key]=Math.max(0,window.__assetsPending[key]-1);
+  maybeReady();
+};
+setTimeout(()=>{                       // slow-load warning, not a lie
+  if(window.__fatal||window.__ready)return;
+  if(window.__assetsPending.req>0)lds.textContent='STILL LOADING — '+window.__assetsPending.req+' REQUIRED ASSETS';
+},12000);
+
+// ============================================================
+// WebGL path (default). WebGPU is per-game — see header comment.
+// ============================================================
+function runWebGL(){
+  // : register context-creation failure BEFORE constructing the renderer,
+  // so a hard context failure surfaces as a fatal overlay instead of a blank page.
+  canvas.addEventListener('webglcontextcreationerror',e=>{
+    showError('WEBGL CONTEXT FAILED — '+(e.statusMessage||'unknown'));
+  });
+  const renderer=new THREE.WebGLRenderer({canvas,antialias:!FAST,powerPreference:'high-performance'});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+  renderer.setSize(innerWidth,innerHeight);
+  renderer.shadowMap.enabled=true;
+  renderer.shadowMap.type=THREE.PCFSoftShadowMap;
+  renderer.toneMapping=THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure=1.1;
+
+  // low-end heuristic (NOT a device classifier): explicit ?fast (chosen at
+  // context creation, so it also drops antialiasing) + software-renderer
+  // string (applied post-creation: pixelRatio/shadows/exposure only).
+  let low=FAST;
+  try{const gl=renderer.getContext();
+    low=low||/swiftshader|llvmpipe|software/i.test(String(gl.getParameter(gl.RENDERER)));
+  }catch(e){}
+  if(low){
+    renderer.setPixelRatio(1);
+    renderer.shadowMap.enabled=false;
+    renderer.toneMappingExposure=0.95;
+    lds.textContent='LOW-END MODE';
+  }
+
+  const scene=new THREE.Scene();
+  scene.fog=new THREE.Fog(0xc8d4e8,120,900);
+  const camera=new THREE.PerspectiveCamera(62,innerWidth/innerHeight,0.1,2000);
+  window.__cam=camera;window.__scene=scene;
+
+  // --- engine helper core (always-on; recipes use these, see lib/) -------
+  window.__renderer=renderer;
+  window.__low=low;
+  const time=window.__time=timeline();               // deterministic scheduler
+  const random=window.__rng=rng(1);                  // seeded RNG (reproducible)
+  const events=window.__events=emitter();            // pub/sub
+  const stats=window.__stats=frameStats();           // fps/frame ms
+  const log=window.__log=sessionLog({key:'three-kit:log:'+location.pathname,capacity:100,interval:2});
+  const hud=window.__hud=createHUD({root:document.getElementById('hud'),speedElement:speedEl});
+  window.addEventListener('pagehide',()=>log.flush());
+
+  // --- production GLB runtime: GLTFLoader + meshopt + KTX2 (Basis) ------
+  const ktx2=new KTX2Loader().setTranscoderPath(ASSET+'libs/basis/').detectSupport(renderer);
+  const gltfLoader=new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).setKTX2Loader(ktx2);
+  // __loadGLB(url, {required=true, parent, scale, name, onLoad}) — errors are
+  // persistent: a required load failure marks __fatal and keeps the overlay.
+    // __loadGLB: Promise-based, single finally — awaits opts.onLoad, survives
+  // synchronous loader throws, DETACHES the model on any failure, returns the
+  // glTF on success or null ().
+  window.__loadGLB=async (url,opts={})=>{
+    const required=opts.required!==false;
+    let root=null;
+    window.__assetStart(required);
+    try{
+      const gltf=await gltfLoader.loadAsync(url);
+      root=gltf.scene;
+      if(!root)throw new Error('GLB has no default scene');
+      if(opts.name!==undefined)root.name=opts.name;
+      if(opts.scale!==undefined)root.scale.setScalar(opts.scale);
+      if(opts.parent)opts.parent.add(root);
+      await opts.onLoad?.(root,gltf);
+      window.__glbLast=root;
+      return gltf;
+    }catch(err){
+      if(root&&root.parent)root.parent.remove(root);   // never leave partial models
+      if(required)showError('ASSET FAILED — '+url);
+      opts.onError?.(err);
+      console.error('GLB load/init failed:',url,err);
+      return null;
+    }finally{
+      window.__assetDone(required);
+    }
+  };
+  // __loadHDR: async, required/optional policy identical to GLBs — a required
+  // HDR failure is FATAL (never false-readiness, ); returns a mapped
+  // equirectangular texture.
+  window.__loadHDR=async (url,{required=true}={})=>{
+    window.__assetStart(required);
+    try{
+      const texture=await new RGBELoader().loadAsync(url);
+      texture.mapping=THREE.EquirectangularReflectionMapping;
+      return texture;
+    }catch(err){
+      console.error('HDR load failed:',url,err);
+      if(required)showError('HDR LOAD FAILED — '+url);
+      throw err;
+    }finally{
+      window.__assetDone(required);
+    }
+  };
+
+  // --- sky dome: IN the scene, synced to the camera AFTER it moves -------
+  const skyGeo=new THREE.SphereGeometry(1600,24,12);
+  const sky=document.createElement('canvas');sky.width=8;sky.height=512;
+  const g=sky.getContext('2d');
+  const grd=g.createLinearGradient(0,0,0,512);
+  ['#1a2540','#3b4a72','#7a86a8','#b9c2d6','#e8e2d0','#f2ead8'].forEach((c,i)=>grd.addColorStop(i/5,c));
+  g.fillStyle=grd;g.fillRect(0,0,8,512);
+  const skyTex=new THREE.CanvasTexture(sky);
+  skyTex.colorSpace=THREE.SRGBColorSpace;
+  const skyMat=new THREE.MeshBasicMaterial({map:skyTex,side:THREE.BackSide,fog:false,depthWrite:false});
+  const skyMesh=new THREE.Mesh(skyGeo,skyMat);
+  scene.add(skyMesh);
+
+  // --- ground test disc (replace with terrain per feature) ---
+  const ground=new THREE.Mesh(
+    new THREE.CircleGeometry(700,48),
+    new THREE.MeshStandardMaterial({color:0x2f4a2f,roughness:1})
+  );
+  ground.rotation.x=-Math.PI/2;ground.receiveShadow=true;scene.add(ground);
+
+  // --- lights ---
+  scene.add(new THREE.HemisphereLight(0xbfd4ff,0x2a3520,0.9));
+  const sun=new THREE.DirectionalLight(0xffe3b8,2.4);
+  sun.position.set(-180,250,120);sun.castShadow=true;
+  sun.shadow.mapSize.set(2048,2048);
+  sun.shadow.camera.left=-160;sun.shadow.camera.right=160;
+  sun.shadow.camera.top=160;sun.shadow.camera.bottom=-160;
+  sun.shadow.camera.far=800;
+  scene.add(sun);scene.add(sun.target);
+
+  // --- PAWN: replace with the real game object ---
+  // Steering contract: D (+1) turns the bow SCREEN-RIGHT with the camera
+  // behind the pawn (heading integrates as h -= steer*k*dt); S drives v<0.
+  // PIVOT CONTRACT (): the pawn ROOT sits on the GROUND at y=0, so any
+  // GLB with ground/keel at y=0 drops straight in; the demo capsule is
+  // offset up by its own half-height as a CHILD.
+  const pawn=new THREE.Group();
+  pawn.position.set(0,0,40);            // gameplay root ON the ground
+  const body=new THREE.Mesh(
+    new THREE.CapsuleGeometry(0.55,1.1,4,12),
+    new THREE.MeshStandardMaterial({color:0xd8402a,roughness:0.35,metalness:0.15})
+  );
+  body.position.y=1.1;                  // capsule sits on the root
+  pawn.add(body);
+  pawn.traverse(o=>{if(o.isMesh){o.castShadow=true;}});
+  scene.add(pawn);window.__pawn=pawn;
+
+  // --- state + physics (per-feature; this is the controllable core) ---
+  const state={x:0,z:40,h:Math.PI/2,v:0,targetThrottle:0,targetSteer:0,steer:0,throttle:0};
+  const MAXV=12,REV=6,ACC=7,DEC=2.5,TURN=0.9;
+  window.__state=state;
+
+  // --- input via actionMap (lib/input.js): keyboard + touch + gamepad map
+  // to abstract actions. Joystick wins while active; gamepads are polled
+  // live EXCEPT under __step/__tick, where __setGamepad() injects a
+  // deterministic pad so tests are reproducible. -------------------------
+  const input={joy:{throttle:0,steer:0,active:false}};
+  const keys=new Set();
+  const actions=window.__actions=actionMap({keys,joy:input.joy});
+  let simulatedPad=null;
+  window.__setGamepad=pad=>{simulatedPad=pad??null;};
+  window.addEventListener('keydown',e=>keys.add(e.code));
+  window.addEventListener('keyup',e=>keys.delete(e.code));
+  window.addEventListener('blur',()=>{actions.reset();joyEnd();});
+  function sampleInput(liveGamepad){
+    actions.update(liveGamepad?firstGamepad():simulatedPad);
+    state.targetThrottle=actions.axis('throttle');
+    state.targetSteer=actions.axis('steer');
+    if(actions.pressed('reset'))resetCam();
+  }
+  // joystick: ANALOG, symmetric deadzone. joySet takes NORMALIZED -1..1
+  // components (screen-up = forward). Magnitude is preserved (not normalized).
+  const joy=document.getElementById('joyBase'),knob=document.getElementById('joyKnob');
+  let activeL=null;
+  function joySet(dxn,dyn){
+    const m=Math.hypot(dxn,dyn);
+    const dead=0.15;
+    knob.style.transform='translate('+(dxn*44)+'px,'+(dyn*44)+'px)';
+    input.joy.active=m>dead;
+    input.joy.steer=clamp(dxn,-1,1);
+    input.joy.throttle=clamp(-dyn,-1,1);   // -dyn>0 = up = forward; magnitude kept
+    if(!input.joy.active){input.joy.steer=0;input.joy.throttle=0;}
+  }
+  function joyEnd(){
+    knob.style.transform='translate(0,0)';
+    input.joy.active=false;input.joy.steer=0;input.joy.throttle=0;activeL=null;
+  }
+  window.__setJoystick=(x,y)=>{ if(x===undefined){joyEnd();return;} joySet(x,y); };
+  if(isTouch){
+    const readJoy=e=>{
+      const r=joy.getBoundingClientRect();
+      const cx=r.left+r.width/2,cy=r.top+r.height/2;
+      return [ (e.clientX-cx)/(r.width/2), (e.clientY-cy)/(r.height/2) ];
+    };
+    joy.addEventListener('touchstart',e=>{
+      const t=e.changedTouches[0]; activeL=t.identifier;
+      const [x,y]=readJoy(t); joySet(clamp(x,-1,1),clamp(y,-1,1));
+    });
+    window.addEventListener('touchmove',e=>{
+      for(const t of e.changedTouches)if(t.identifier===activeL){
+        const [x,y]=readJoy(t); joySet(clamp(x,-1,1),clamp(y,-1,1));
+      }
+    },{passive:true});
+    window.addEventListener('touchend',e=>{if(![...e.touches].some(t=>t.identifier===activeL))joyEnd();});
+    window.addEventListener('touchcancel',()=>joyEnd());
+  }
+  // Orbit camera: ONE tracked pointer; wheel zooms.
+  const SENS=0.0038;
+  let orbitPtr=null,lastX=0,lastY=0;
+  canvas.addEventListener('pointerdown',e=>{
+    if(orbitPtr!==null)return;
+    orbitPtr=e.pointerId;lastX=e.clientX;lastY=e.clientY;
+    canvas.setPointerCapture&&canvas.setPointerCapture(e.pointerId);
+  });
+  canvas.addEventListener('pointermove',e=>{
+    if(e.pointerId!==orbitPtr)return;
+    const dx=e.clientX-lastX,dy=e.clientY-lastY;
+    lastX=e.clientX;lastY=e.clientY;
+    CAM_T.yawRel-=dx*SENS;CAM_T.pitch=clampPitch(CAM_T.pitch-dy*SENS);
+  });
+  const endOrbit=e=>{if(e.pointerId===orbitPtr){orbitPtr=null;}};
+  canvas.addEventListener('pointerup',endOrbit);
+  canvas.addEventListener('pointercancel',endOrbit);
+  canvas.addEventListener('wheel',e=>{e.preventDefault();CAM_T.dist=Math.max(3,Math.min(46,CAM_T.dist-e.deltaY*0.03));},{passive:false});
+  canvas.addEventListener('dblclick',()=>resetCam());
+
+  // context-loss: reload-on-restoration (state recovery is per-game).
+  canvas.addEventListener('webglcontextlost',e=>e.preventDefault());
+  canvas.addEventListener('webglcontextrestored',()=>location.reload());
+  canvas.addEventListener('webglcontextcreationerror',e=>{
+    showError('WEBGL UNAVAILABLE — '+(e.statusMessage||'context creation failed'));
+  });
+
+  addEventListener('resize',()=>{
+    camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth,innerHeight);
+  });
+
+  function updateGame(dt){
+    const cur=state;
+    cur.throttle+=((cur.targetThrottle-cur.throttle))*Math.min(1,dt*3);
+    cur.steer   +=((cur.targetSteer-cur.steer))*Math.min(1,dt*5);
+    let target=0;
+    if(cur.throttle>0.05)target=cur.throttle*MAXV;
+    else if(cur.throttle<-0.05)target=cur.throttle*REV;
+    cur.v+=(target-cur.v)*Math.min(1,dt*(ACC/MAXV));
+    cur.h-=cur.steer*(0.35+Math.min(1,Math.abs(cur.v)/MAXV)*TURN)*dt;
+    cur.x+=Math.sin(cur.h)*cur.v*dt;cur.z+=Math.cos(cur.h)*cur.v*dt;
+    pawn.position.set(cur.x,0,cur.z);     // root ON the ground ()
+    pawn.rotation.y=cur.h;
+    hud.speed(cur.v);
+  }
+  function updateOrbitCamera(dt){         // default camera: pawn-relative orbit
+    const bx=pawn.position.x,bz=pawn.position.z;
+    const k=Math.min(1,dt*6);
+    CAM.yawRel+=(CAM_T.yawRel-CAM.yawRel)*k;
+    CAM.pitch +=(CAM_T.pitch -CAM.pitch )*k;
+    CAM.dist  +=(CAM_T.dist  -CAM.dist  )*k;
+    const spin=state.h+CAM.yawRel,horiz=Math.cos(CAM.pitch);
+    camera.position.set(bx+Math.sin(spin)*horiz*CAM.dist,
+                        Math.max(0.5,1.3+Math.sin(CAM.pitch)*CAM.dist),
+                        bz+Math.cos(spin)*horiz*CAM.dist);
+    camera.lookAt(bx,1.05,bz);
+    camera.fov=62+Math.min(1,Math.abs(state.v)/MAXV)*12;
+    camera.updateProjectionMatrix();
+  }
+  // RECIPE SEAM (): games override updateGameCamera() to install their own
+  // controller (chase/top-down/dolly) — simulate() only calls this seam, never
+  // the orbit code directly. Keep syncWorld() for the sky/light lockstep.
+  function updateGameCamera(dt){ updateOrbitCamera(dt); }
+  function syncWorld(){
+    skyMesh.position.copy(camera.position);
+    sun.position.set(pawn.position.x-180,250,pawn.position.z+120);
+    sun.target.position.set(pawn.position.x+60,0,pawn.position.z+30);
+  }
+  // ONE simulation entry point: input -> time -> game -> camera -> world sync.
+  function simulate(dt,liveGamepad=false){
+    if(!Number.isFinite(dt)||dt<0)throw new RangeError('simulate: dt must be finite and >= 0');
+    sampleInput(liveGamepad);
+    time.update(dt);
+    // RECIPE SLOT (S-fix): an external recipe can take over gameplay by setting
+    // window.__game = { update, camera, reset } — internally-directed updates
+    // and resets route through these by default. This makes a recipe composable
+    // WITHOUT editing the template (directly usable by lower-tier models).
+    const g=window.__game;
+    (g&&g.update||updateGame)(dt);
+    (g&&g.camera||updateGameCamera)(dt);
+    syncWorld();
+    hud.update(dt);
+  }
+  function resetGame(){
+    Object.assign(state,{x:0,z:40,h:Math.PI/2,v:0,targetThrottle:0,targetSteer:0,steer:0,throttle:0});
+    pawn.position.set(0,0,40);
+    pawn.rotation.set(0,Math.PI/2,0);
+  }
+  function applyReset(){          // single boot/reset entry: gameplay slot then camera slot
+    const g=window.__game;
+    (g&&g.reset||resetGame)();
+    (g&&g.camera||updateGameCamera)(0);
+  }
+
+  // --- loop + deterministic test hooks (all routed through simulate()) ---
+  // Expose internals so a headless harness can drive and assert the game like
+  // the __p hooks — e.g. the optimized-artifact loader gate (/).
+  window.__scene=scene; window.__THREE=THREE; window.__camera=camera;
+  let lastTimestamp=null;
+  window.__pause=false;
+  function render(){renderer.render(scene,camera);}
+  window.__tick=(dt=1/60)=>{simulate(dt,false);render();};
+  window.__step=(n=1,dt=1/60)=>{
+    if(!Number.isInteger(n)||n<0)throw new RangeError('__step: n must be a nonnegative integer');
+    if(!Number.isFinite(dt)||dt<0)throw new RangeError('__step: invalid dt');
+    window.__pause=true;lastTimestamp=null;
+    for(let i=0;i<n;i++)simulate(dt,false);
+    render();
+  };
+  window.__reset=()=>{
+    actions.reset();joyEnd();simulatedPad=null;
+    time.reset();random.reset();stats.reset();hud.reset();
+    resetCam();Object.assign(CAM,CAM_T);
+    applyReset();
+    lastTimestamp=null;                // force a fresh dt after reset
+    sun.position.set(pawn.position.x-180,250,pawn.position.z+120);
+    sun.target.position.set(pawn.position.x+60,0,pawn.position.z+30);
+    skyMesh.position.copy(camera.position);
+    render();
+  };
+  window.__inspect=()=>JSON.stringify({
+    state,ready:window.__ready,fatal:window.__fatal,pending:window.__assetsPending,low,paused:window.__pause,
+    cam:[+camera.position.x.toFixed(2),+camera.position.y.toFixed(2),+camera.position.z.toFixed(2)],
+    pawn:[+pawn.position.x.toFixed(3),+pawn.position.z.toFixed(3),+pawn.rotation.y.toFixed(3)],
+    pawnY:+pawn.position.y.toFixed(3),
+    input:{source:actions.source,throttle:actions.axis('throttle'),steer:actions.axis('steer')},
+    info:{draw:renderer.info.render.calls,tris:renderer.info.render.triangles,fps:+stats.fps.toFixed(1),frameMs:+stats.ms.toFixed(2)},
+    simT:+time.now.toFixed(6),scheduled:time.pending,rngState:random.state,hud:hud.state
+  });
+  applyReset();
+  syncWorld();
+  render();                                        // correct first frame, even paused
+  // : gameplay advances ONLY when ready and never behind a fatal error;
+  // rendering continues while merely loading so the shell is visible.
+  renderer.setAnimationLoop(ts=>{
+    if(window.__pause||!window.__ready||window.__fatal){
+      lastTimestamp=null;
+      if(!window.__fatal)render();
+      return;
+    }
+    const dt=lastTimestamp===null?0:Math.min(0.05,Math.max(0,(ts-lastTimestamp)/1000));
+    lastTimestamp=ts;
+    if(dt>0)simulate(dt,true);
+    render();
+    if(stats.frame(ts))log.add('frame',{fps:+stats.fps.toFixed(1),calls:renderer.info.render.calls,triangles:renderer.info.render.triangles},ts/1000);
+  });
+  window.__bootOK=true;
+  maybeReady();
+}
+try{runWebGL();}catch(err){
+  console.error(err);
+  showError('STARTUP ERROR — '+(err&&err.message?err.message:String(err)));
+}
+</script></body></html>

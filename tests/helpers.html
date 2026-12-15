@@ -1,0 +1,423 @@
+<!-- Three Game Kit — headless helper acceptance suite (Astra spec K.8).
+     Load this page in any browser (no WebGL needed): it prints PASS/FAIL per helper API. -->
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Three Game Kit — Helper Tests</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+    "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.10.1/build/index.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<pre id="result">Running…</pre>
+<script>
+  // : observable import-failure reporting — if any helper module fails to
+  // load, the module body never runs; surface the error instead of a blank page.
+  window.addEventListener('error', (e) => {
+    if (window.__testsPassed === undefined && document.getElementById('result')) {
+      document.getElementById('result').textContent =
+        JSON.stringify({ importFailure: String(e.message || e.error) }, null, 2);
+      window.__testsPassed = false;
+    }
+  });
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+import { clamp, damp, forward, angleDelta } from '../lib/math.js';
+import { rng, noise2D } from '../lib/random.js';
+import { timeline, fixedStep } from '../lib/time.js';
+import { pool } from '../lib/pool.js';
+import { emitter } from '../lib/events.js';
+import { machine } from '../lib/machine.js';
+import { saveStore } from '../lib/save.js';
+import { frameStats, sessionLog } from '../lib/stats.js';
+import { actionMap } from '../lib/input.js';
+import { chaseCamera, cameraFX } from '../lib/camera.js';
+import { terrain, scatter } from '../lib/world.js';
+import { particles, shockwave, screenFlash } from '../lib/fx.js';
+import { createHUD, menuState } from '../lib/hud.js';
+import { audioKit } from '../lib/audio.js';
+import { arrive, waypoints, boids } from '../lib/ai.js';
+import { staticCollider } from '../lib/collision.js';
+import { water } from '../lib/water.js';   // all 17 modules now load ()
+
+const results = [];
+
+function test(name, fn) {
+  try {
+    fn();
+    results.push({ name, pass: true });
+  } catch (error) {
+    results.push({
+      name,
+      pass: false,
+      error: String(error)
+    });
+  }
+}
+
+function assert(value, message = 'Assertion failed') {
+  if (!value) throw new Error(message);
+}
+
+function near(a, b, epsilon = 1e-6) {
+  assert(Math.abs(a - b) < epsilon, `${a} != ${b}`);
+}
+
+test('math', () => {
+  assert(clamp(2) === 1);
+  near(forward(0).y, 1);
+  near(forward(Math.PI / 2).x, 1);
+  near(angleDelta(0, Math.PI * 2), 0);
+
+  const a = damp(0, 10, 5, 1);
+  let b = 0;
+
+  for (let i = 0; i < 60; i++) b = damp(b, 10, 5, 1 / 60);
+
+  near(a, b);
+});
+
+test('seeded randomness', () => {
+  const a = rng(7);
+  const b = rng(7);
+
+  for (let i = 0; i < 100; i++) {
+    assert(a.next() === b.next());
+  }
+
+  const noise = noise2D(7);
+  assert(noise(3.5, -2) === noise2D(7)(3.5, -2));
+});
+
+test('timeline', () => {
+  const time = timeline();
+  let fired = 0;
+  const value = { x: 0 };
+
+  time.after(1, () => fired++);
+  time.tween(value, { x: 10 }, 1);
+
+  for (let i = 0; i < 60; i++) time.update(1 / 60);
+
+  assert(fired === 1);
+  near(value.x, 10);
+  near(time.now, 1);
+
+  time.reset();
+  assert(time.pending === 0);
+});
+
+test('fixed step', () => {
+  let n = 0;
+  const physics = fixedStep(() => n++);
+
+  physics.update(1 / 30);
+  assert(n === 2);
+
+  physics.update(1);
+  assert(n === 7);
+});
+
+test('object pool', () => {
+  const objects = pool(() => ({}), { capacity: 1 });
+
+  const first = objects.acquire();
+  assert(objects.acquire() === null);
+
+  objects.release(first);
+  assert(objects.acquire() === first);
+
+  objects.dispose();
+});
+
+test('events', () => {
+  const events = emitter();
+  let count = 0;
+
+  events.once('a', () => count++);
+  events.emit('a');
+  events.emit('a');
+
+  assert(count === 1);
+});
+
+test('state machine', () => {
+  const fsm = machine('a', {
+    a: {},
+    b: {}
+  });
+
+  fsm.go('b');
+  fsm.update(0.5);
+
+  assert(fsm.is('b'));
+  near(fsm.elapsed, 0.5);
+
+  fsm.reset();
+  assert(fsm.is('a'));
+});
+
+test('save fallback', () => {
+  const save = saveStore('test', { score: 0 }, { storage: null });
+
+  save.patch({ score: 42 });
+
+  assert(save.data.score === 42);
+  assert(!save.persistent);
+});
+
+test('stats', () => {
+  const stats = frameStats();
+
+  for (let i = 0; i <= 120; i++) {
+    stats.frame(i * 1000 / 60);
+  }
+
+  near(stats.fps, 60, 0.01);
+
+  const log = sessionLog({ storage: null, capacity: 2 });
+
+  log.add('a');
+  log.add('b');
+  log.add('c');
+
+  assert(log.entries.length === 2);
+});
+
+test('action arbitration', () => {
+  const keys = new Set(['KeyW', 'KeyD']);
+  const joy = { active: false, throttle: 0, steer: 0 };
+  const input = actionMap({ keys, joy });
+
+  input.update();
+
+  assert(input.axis('throttle') === 1);
+  assert(input.axis('steer') === 1);
+  assert(input.pressed('forward'));
+
+  input.update();
+  assert(!input.pressed('forward'));
+
+  joy.active = true;
+  joy.throttle = -0.6;
+  joy.steer = 0.2;
+
+  input.update({ axes: [1, -1], buttons: [] });
+
+  near(input.axis('throttle'), -0.6);
+  near(input.axis('steer'), 0.2);
+
+  joy.active = false;
+  input.update({ axes: [0.5, -0.7], buttons: [] });
+
+  near(input.axis('throttle'), 0.7);
+});
+
+test('chase camera', () => {
+  const target = new THREE.Object3D();
+  const camera = new THREE.PerspectiveCamera(62);
+
+  const follow = chaseCamera(camera, target);
+
+  near(camera.position.z, -9);
+  near(camera.position.y, 4);
+
+  target.rotation.y = Math.PI / 2;
+  follow.reset();
+
+  near(camera.position.x, -9);
+
+  const fx = cameraFX(camera);
+  const original = camera.position.clone();
+
+  fx.shake();
+  fx.kick();
+  fx.update(0.05);
+  fx.begin();
+
+  near(camera.position.distanceTo(original), 0);
+  near(camera.fov, 62);
+});
+
+test('terrain triangle interpolation', () => {
+  const scene = new THREE.Scene();
+
+  const land = terrain(scene, {
+    size: 20,
+    segments: 8,
+    sample: (x, z) => x * 0.5 + z * 0.25
+  });
+
+  near(land.height(3, 4), 2.5);
+  near(land.height(-10, -10), -7.5);
+
+  const forest = scatter(scene, {
+    count: 10,
+    seed: 5,
+    size: 10,
+    height: land.height
+  });
+
+  assert(forest.count === 10);
+
+  forest.dispose();
+  land.dispose();
+
+  assert(scene.children.length === 0);
+});
+
+test('particles and effects', () => {
+  const scene = new THREE.Scene();
+  const p = particles(scene, { capacity: 5 });
+
+  p.emit(new THREE.Vector3(), 20);
+  assert(p.count === 5);
+
+  p.update(2);
+  assert(p.count === 0);
+
+  const wave = shockwave(scene);
+  wave.trigger(new THREE.Vector3());
+  wave.update(1);
+
+  assert(!wave.mesh.visible);
+
+  const flash = screenFlash({ parent: null });
+  flash.trigger();
+  flash.update(1);
+
+  near(flash.opacity, 0);
+
+  wave.dispose();
+  p.dispose();
+  flash.dispose();
+});
+
+test('headless HUD and menu', () => {
+  const hud = createHUD({ root: null, speedElement: null });
+  let complete = false;
+
+  hud.countdown(1, () => { complete = true; });
+  hud.update(1);
+
+  assert(complete);
+
+  const menu = menuState({ parent: null });
+
+  menu.start();
+  assert(menu.playing);
+
+  menu.pause();
+  assert(!menu.playing);
+
+  menu.dispose();
+  hud.dispose();
+});
+
+test('audio before unlock', () => {
+  const audio = audioKit();
+
+  assert(!audio.unlocked);
+  assert(audio.tone() === null);
+
+  audio.mute(true);
+  assert(audio.muted);
+});
+
+test('AI steering', () => {
+  const velocity = arrive({ x: 0, z: 0 }, { x: 0, z: 0 });
+  near(velocity.length(), 0);
+
+  const actor = new THREE.Object3D();
+
+  const route = waypoints(actor, [{ x: 1, z: 0 }], {
+    speed: 2,
+    radius: 0.01,
+    loop: false
+  });
+
+  for (let i = 0; i < 60; i++) route.update(1 / 60);
+
+  assert(route.done);
+  near(actor.position.x, 1, 0.02);
+
+  const actors = Array.from({ length: 200 }, () => new THREE.Object3D());
+
+  const flock = boids(actors);
+  assert(flock.count === 64);
+});
+
+test('staticCollider: raycast/ground/overlaps/resolve', () => {
+  const groundMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(4, 4),
+    new THREE.MeshBasicMaterial()
+  );
+  groundMesh.rotation.x = -Math.PI / 2;                 // horizontal plane at y=0
+  const col = staticCollider(groundMesh);
+  near(col.ground(0, 0), 0, 0.01);
+  near(col.ground(1.2, -1.5), 0, 0.01);
+  assert(col.overlaps(new THREE.Vector3(0, 0.4, 0), 0.5));
+  assert(!col.overlaps(new THREE.Vector3(10, 10, 10), 0.5));
+  const hit = col.raycast(new THREE.Vector3(0, 5, 0), new THREE.Vector3(0, -1, 0), 20);
+  assert(hit && hit.distance > 0);
+  const center = new THREE.Vector3(0, -0.4, 0);
+  assert(col.resolveSphere(center, 0.5));               // pushed back above surface
+  assert(center.y > -0.01);
+  col.dispose();
+});
+
+test('world: noncoplanar diagonal terrain', () => {
+  const s = new THREE.Scene();
+  const t = terrain(s, { base: -4, amplitude: 16, seed: 9 });
+  const ys = [];
+  for (let i = -8; i <= 8; i++) ys.push(t.height(i, i)); // diagonal cross-section
+  assert(ys.every(Number.isFinite));
+  const range = Math.max(...ys) - Math.min(...ys);
+  assert(range > 0.5);                                   // NOT a flat plane
+});
+
+test('water: lifecycle construct/update/reset', () => {
+  const s = new THREE.Scene();
+  const before = s.children.length;
+  const sea = water(s, { low: true, y: 0, size: 200, resolution: 64 });
+  assert(typeof sea.update === 'function');
+  assert(typeof sea.reset === 'function');
+  assert(s.children.length === before + 1);
+  sea.update(1 / 60);
+  sea.reset();
+});
+
+window.__testResults = results;
+window.__testsPassed = results.every(result => result.pass);
+
+document.getElementById('result').textContent =
+  JSON.stringify(results, null, 2);
+
+if (!window.__testsPassed) {
+  console.error('Game kit helper tests failed', results);
+}
+
+// Machine-readable completion signal for scripts/run_helpers.py and CI.
+const helperFailures = results.filter(result => !result.pass);
+window.__HELPER_TEST_RESULT__ = {
+  done: true,
+  suites: results.length,
+  failed: helperFailures.length,
+  failures: helperFailures.map(result => ({
+    name: String(result.name),
+    error: String(result.message || result.error || 'Assertion failed')
+  }))
+};
+document.documentElement.dataset.testStatus = helperFailures.length === 0 ? 'passed' : 'failed';
+</script>
+</body>
+</html>
